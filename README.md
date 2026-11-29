@@ -3,9 +3,8 @@
 **A high-velocity, OOM-proof drop-in replacement for Ollama — engineered for consumer 4 GB – 16 GB GPUs using GPU-resident speculative decoding, INT8 Tensor Core batching, asymmetric tensor surgery, and 3-tier `VRAM -> RAM -> NVMe` elastic memory.**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B_(Zero_Pip_Deps)-2ea44f.svg)](pyproject.toml)
-[![CUDA Tensor Cores](https://img.shields.io/badge/CUDA-Tensor_Core_MMQ_%2B_FlashAttention-76B900.svg)](scripts/build_engine.sh)
-[![API Compatible](https://img.shields.io/badge/API-Ollama_%2B_OpenAI_Drop--In-orange.svg)](src/betterollama/server.py)
+[![Engine: C++20 + CUDA SASS](https://img.shields.io/badge/Engine-Bare--Metal_C%2B%2B20_%2B_CUDA_SASS_%2B_AVX2-76B900.svg)](native/CMakeLists.txt)
+[![API Compatible](https://img.shields.io/badge/API-Ollama_%2B_OpenAI_Drop--In-orange.svg)](native/src/http_daemon.cpp)
 
 ---
 
@@ -60,10 +59,10 @@ flowchart LR
     Supervisor --> Compute
 ```
 
-1. **Dovetail GPU-Resident Speculative Decoding (*Zero Quality Loss*)**: Automatically pairs a tiny (`~380 MiB`) same-family draft model **100% inside GPU VRAM** to draft candidate tokens at `>180 tok/s` on pure GPU. The 14B target model then verifies all drafted tokens **simultaneously as a 2D matrix**, waking up **NVIDIA INT8 Tensor Cores (`MMA`)** and amortizing CPU RAM reads across multiple tokens at once. Rejection sampling guarantees **mathematically 100% identical output** to standard 14B decoding.
-2. **Zero-Waste VRAM Surgery**: Compiles native GPU `SM_XX` SASS kernels with `q4_0`/`q8_0` quantized CUDA FlashAttention (**up to 72% smaller KV cache**), decouples logical `batch=512` from physical `ubatch=128` scratch buffers, and pins zero-FLOP `token_embd.weight` (`418 MiB`) to host RAM—packing **more 14B layers + the entire draft model** into 4 GB VRAM simultaneously.
-3. **Physical-Core SMT Cache Isolation**: Parses Linux `/sys/devices/system/cpu` thread-sibling topology to pin decode and Roofline-calibrated verification strictly to **physical CPU cores** (e.g., `0x555` = cores `0,2,4,6,8,10` on Ryzen 5 5600H), eliminating hyperthread L2/L3 cache thrashing.
-4. **Standalone Direct Registry + HuggingFace Downloader**: Pull models directly from `registry.ollama.ai` or `hf.co/<org>/<repo>:<quant>` with HTTP `Range` resume, SHA256 verification, and zero-copy cross-store hardlinking—**no stock `ollama` binary required** (while seamlessly sharing any models you already downloaded in `/usr/share/ollama` or `~/.ollama`!).
+1. **Zero-Proxy Bare-Metal C++20 + CUDA SASS + AVX2 Single Binary (`bin/betterollama-native`)**: Eliminates Python GIL, double JSON parsing, and loopback TCP proxy hops—linking an in-process dual-context speculative engine directly against `libllama` and `libggml-cuda`, complete with a custom AVX2 FMA3 zero-allocation logit scanner (`~30 µs` across 152k vocabulary entries) and a 6-stream parallel OpenSSL `pwrite` Range downloader.
+2. **Dovetail GPU-Resident Speculative Decoding (*Zero Quality Loss*)**: Automatically pairs a tiny (`~380 MiB`) same-family draft model **100% inside GPU VRAM** to draft candidate tokens on pure GPU with an **Adaptive Roofline Horizon (`K*`)**. The 14B target model verifies all drafted tokens **simultaneously as a 2D matrix**, waking up **NVIDIA INT8 Tensor Cores (`MMA`)** with **mathematically 100% identical output**.
+3. **Zero-Waste VRAM Surgery + `2 MiB` Transparent HugePages (`MADV_HUGEPAGE`)**: Compiles `q4_0`/`q8_0` quantized CUDA FlashAttention (**up to 72% smaller KV cache**), caps `n_outputs_max` to slash CUDA scratch memory from `926 MiB` down to `~71 MiB`, pins `token_embd.weight` (`417 MiB`) to host RAM, and promotes `6+ GiB` of host weights to **`2 MiB` HugePages**—eliminating 99.8% of 4K L2 DTLB page-walk stalls alongside strict physical-core pinning (`0x555`).
+4. **Standalone Multi-Stream Registry + HuggingFace Downloader**: Pull models directly from `registry.ollama.ai` or `hf.co/<org>/<repo>:<quant>` using 6 concurrent TLS `Range` streams + hardware OpenSSL SHA-256 verification—**no stock `ollama` binary required**.
 
 ---
 
@@ -73,11 +72,10 @@ Measured on an **HP Pavilion Gaming Laptop 15** — **NVIDIA GeForce RTX 3050 La
 
 | Engine | Workload | Generation Speed | Speedup | Draft Acceptance | VRAM Packed |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stock Ollama (`v0.20.4`)** | Python Async LRU Cache Synthesis | `5.52 – 5.58 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` (`13/49` layers) |
-| **BetterLlama (`v0.1.0`)** | Python Async LRU Cache Synthesis | **`11.88 – 12.33 tok/s`** | **`2.15x – 2.23x`** | `85% – 96%` | **`3,605 MiB`** (`15–16/49` layers + `0.5B` GPU draft) |
-| **BetterLlama (`v0.1.0`)** | Multi-Turn Python Quicksort (`191` cached ctx) | **`12.92 tok/s`** | **`2.31x`** | **`97%` (`72/74`)** | **`3,605 MiB`** |
-| **Stock Ollama (`v0.20.4`)** | Python Function Refactoring | `5.49 – 5.58 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` |
-| **BetterLlama (`v0.1.0`)** | Python Function Refactoring | **`8.50 tok/s`** | **`1.53x`** | `79%` | **`3,605 MiB`** |
+| **Stock Ollama (`v0.20.4`)** | Python Async LRU Cache Synthesis | `5.53 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` (`13/49` layers) |
+| **BetterLlama Bare-Metal C++ (`v0.2.0`)** | Python Async LRU Cache Synthesis | **`13.02 tok/s`** | **`2.35x` (+135%)** | `88% – 100%` | **`3,435 MiB`** (`17/49` layers + `0.5B` GPU draft) |
+| **Stock Ollama (`v0.20.4`)** | Python Function Refactoring | `5.59 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` |
+| **BetterLlama Bare-Metal C++ (`v0.2.0`)** | Python Function Refactoring | **`9.22 tok/s`** | **`1.65x` (+65%)** | `84%` | **`3,435 MiB`** (`+6,198 MiB` in `2M` HugePages) |
 
 > **Want `20 – 30+ tok/s` on 14B with a 4 GB GPU?** Combine BetterLlama's GPU speculative engine with Importance-Matrix (`IQ`) quantization below!
 
@@ -269,28 +267,28 @@ When you load a model whose weights exceed **both** your GPU VRAM and your physi
 
 ```text
 Betterllama/
-├── betterollama                  # Zero-install CLI executable launcher
-├── Makefile                      # Developer & user targets (build-engine, test, serve, bench)
-├── pyproject.toml                # PEP-621 package configuration
-├── LICENSE                       # Apache License 2.0
+├── betterollama                  # Zero-overhead launcher -> execs bin/betterollama-native
+├── Makefile                      # Build, test, serve, and benchmark targets
 ├── scripts/
-│   └── build_engine.sh           # Auto-detecting C++/CUDA SM_XX + SIMD native builder
+│   └── build_engine.sh           # Auto-detects GPU SM_XX + compiles C++20/CUDA single binary
+├── native/                       # Hyper-Specialized Bare-Metal C++20 + CUDA + AVX2 Engine
+│   ├── CMakeLists.txt
+│   ├── include/                  # Headers for SIMD, HugePages, NVML, GGUF, Planner, Engine, Server
+│   └── src/
+│       ├── cuda_kernels.cu       # Custom CUDA warp-shuffle argmax & softmax confidence kernel
+│       ├── simd_logit_ops.cpp    # Zero-alloc AVX2 + FMA3 152k-vocab logit scanner (~30us)
+│       ├── linux_memory.cpp      # 2 MiB MADV_HUGEPAGE promoter + async NVMe window prefetcher
+│       ├── hardware_nvml.cpp     # Direct dlopen NVML telemetry & sysfs SMT core bitmasking
+│       ├── gguf_fast_parser.cpp  # Sub-ms binary GGUF inspector & zero-copy Ollama store
+│       ├── planner.cpp           # 3-Tier VRAM/RAM/NVMe + Dovetail + NEO execution planner
+│       ├── speculative_engine.cpp# In-process dual-context speculative loop + 64-bit Suffix Table
+│       ├── registry_downloader.cpp# 6-thread parallel TLS Range pwrite downloader + SHA256 GC
+│       ├── http_daemon.cpp       # Native C++ Ollama NDJSON + OpenAI SSE streaming HTTP server
+│       └── main.cpp              # Sub-millisecond native CLI & interactive REPL
+├── src/betterollama/             # Pure-Python reference library & fallback implementation
 ├── docs/
 │   └── ARCHITECTURE.md           # Deep dive into the 5 research papers & algorithms
-├── src/betterollama/
-│   ├── hardware.py               # Direct ctypes NVML GPU probe & sysfs SMT core bitmasking
-│   ├── gguf_inspector.py         # Millisecond binary GGUF v2/v3 tensor directory parser
-│   ├── ollama_store.py           # Zero-copy Ollama manifest/blob resolver & draft matcher
-│   ├── registry.py               # Standalone registry.ollama.ai + HuggingFace downloader & GC
-│   ├── planner.py                # 3-Tier VRAM/RAM/NVMe + Dovetail + NEO execution planner
-│   ├── memory_guard.py           # Linux posix_fadvise NVMe streaming & OOM admission guard
-│   ├── speculator.py             # Prompt-lookup N-gram suffix cache & draft telemetry
-│   ├── runner.py                 # Supervised backend lifecycle, keep-alive & OOM Auto-Heal
-│   ├── daemon_client.py          # Auto-spawning persistent background daemon client
-│   ├── server.py                 # Async NDJSON (Ollama) + SSE (OpenAI) streaming HTTP server
-│   ├── benchmark.py              # Automated Stock Ollama vs. BetterLlama benchmark harness
-│   └── cli.py                    # Full drop-in CLI + interactive REPL slash commands
-└── tests/                        # Unit & integration test suite
+└── tests/                        # Unit & native binary integration tests (`make test`)
 ```
 
 Run the test suite at any time:

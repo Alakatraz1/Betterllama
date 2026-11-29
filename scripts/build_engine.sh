@@ -136,4 +136,31 @@ for target in llama-server llama-cli llama-speculative; do
     fi
 done
 
-echo "[BetterOllama] Native engine successfully installed into ${BIN_DIR}"
+echo "[BetterOllama] Compiling Bare-Metal C++20 + CUDA SASS single binary (betterollama-native)..."
+NATIVE_CMAKE_ARGS=(
+    -DCMAKE_BUILD_TYPE=Release
+)
+if [ -n "${ACTIVE_NVCC:-}" ]; then
+    if command -v gcc-13 >/dev/null 2>&1 && command -v g++-13 >/dev/null 2>&1; then
+        NATIVE_CMAKE_ARGS+=(
+            -DCMAKE_C_COMPILER=gcc-13
+            -DCMAKE_CXX_COMPILER=g++-13
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13
+        )
+    fi
+    NATIVE_CMAKE_ARGS+=(
+        -DBETTEROLLAMA_USE_CUDA=ON
+        -DCMAKE_CUDA_COMPILER="${ACTIVE_NVCC}"
+        -DCUDAToolkit_ROOT="${ACTIVE_CUDA_ROOT}"
+        -DCMAKE_CUDA_ARCHITECTURES="${SM_ARCH}"
+        -DCMAKE_BUILD_RPATH="${RPATH_LIST}"
+    )
+else
+    NATIVE_CMAKE_ARGS+=(-DBETTEROLLAMA_USE_CUDA=OFF)
+fi
+
+cmake -B "${ROOT_DIR}/native/build" -S "${ROOT_DIR}/native" "${NATIVE_CMAKE_ARGS[@]}"
+cmake --build "${ROOT_DIR}/native/build" --config Release -j "${JOBS}"
+cp -f "${ROOT_DIR}/native/build/betterollama-native" "${BIN_DIR}/betterollama-native"
+
+echo "[BetterOllama] Bare-metal C++20/CUDA engine successfully installed into ${BIN_DIR}/betterollama-native"

@@ -2,6 +2,7 @@
 vendor/
 bin/
 build/
+native/build/
 dist/
 *.egg-info/
 

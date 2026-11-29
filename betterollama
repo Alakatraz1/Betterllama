@@ -1,15 +1,10 @@
-#!/usr/bin/env python3
-"""Zero-install executable entrypoint for BetterOllama."""
-
-import os
-import sys
-
-ROOT = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(ROOT, "src")
-if SRC not in sys.path:
-    sys.path.insert(0, SRC)
-
-from betterollama.cli import main
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+#!/usr/bin/env sh
+# Zero-overhead bare-metal launcher: directly execs the compiled C++20/CUDA
+# `bin/betterollama-native` binary (0ms Python startup), falling back to the
+# reference Python implementation only if the native binary is not yet built.
+set -e
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -x "${ROOT}/bin/betterollama-native" ] && [ "$1" != "build-engine" ]; then
+    exec "${ROOT}/bin/betterollama-native" "$@"
+fi
+PYTHONPATH="${ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m betterollama.cli "$@"
