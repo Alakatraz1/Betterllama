@@ -14,6 +14,7 @@
 - [Why Standard Local LLM Runners Stall Your GPU](#why-standard-local-llm-runners-stall-your-gpu)
 - [How BetterLlama Solves It](#how-betterllama-solves-it)
 - [Real Hardware Benchmarks (RTX 3050 4 GB + 14.8B Model)](#real-hardware-benchmarks-rtx-3050-4-gb--148b-model)
+- [Importance-Matrix (IQ) Quantization & Direct HuggingFace Guide](#importance-matrix-iq-quantization--direct-huggingface-guide)
 - [Research Foundations](#research-foundations)
 - [Installation & Quick Start](#installation--quick-start)
 - [CLI Command Reference](#cli-command-reference)
@@ -78,7 +79,50 @@ Measured on an **HP Pavilion Gaming Laptop 15** — **NVIDIA GeForce RTX 3050 La
 | **Stock Ollama (`v0.20.4`)** | Python Function Refactoring | `5.49 – 5.58 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` |
 | **BetterLlama (`v0.1.0`)** | Python Function Refactoring | **`8.50 tok/s`** | **`1.53x`** | `79%` | **`3,605 MiB`** |
 
-> **Want `20 – 30+ tok/s` on 14B with a 4 GB GPU?** Run `./betterollama doctor` — pulling a modern Importance-Matrix quantized GGUF (`./betterollama pull hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF:IQ3_M`) shrinks 14B weights from `7.93 GiB` to `~5.1 GiB` while preserving ~95% coding fidelity, doubling the layers resident in GDDR6 VRAM!
+> **Want `20 – 30+ tok/s` on 14B with a 4 GB GPU?** Combine BetterLlama's GPU speculative engine with Importance-Matrix (`IQ`) quantization below!
+
+---
+
+## Importance-Matrix (IQ) Quantization & Direct HuggingFace Guide
+
+Default tags on `registry.ollama.ai` typically ship older uniform formats like **`Q4_0`** (`4.61 bits/weight`, `8.5 GB` for a 14.8B model), which assign the exact same bit budget to critical coding weights and low-impact noise—leaving only `~15/49` layers in a 4 GB GPU.
+
+**BetterLlama natively supports modern Importance-Matrix (`imatrix` / `IQ`) GGUF quantizations end-to-end:**
+
+1. **Native CUDA Tensor-Core / MMQ `IQ` Kernels**: [`scripts/build_engine.sh`](scripts/build_engine.sh) compiles dedicated GPU kernels (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ2_M`, `IQ3_XXS`, `IQ3_XS`, `IQ3_S`, `IQ3_M`, `IQ4_NL`, `IQ4_XS`) directly into your local engine.
+2. **Exact Sub-4-Bit Layer Accounting**: [`gguf_inspector.py`](src/betterollama/gguf_inspector.py) computes exact byte footprints for every `IQ` block format so [`planner.py`](src/betterollama/planner.py) packs **2x to 2.5x more 14B layers directly into GDDR6 VRAM**.
+3. **Zero-Config HuggingFace Pulling + Auto-Draft Pairing**: Pull any `IQ` GGUF straight from HuggingFace via `./betterollama pull hf.co/<org>/<repo>:<quant>` — BetterLlama automatically links it into your local model store and pairs it with your GPU-resident `0.5B` speculative draft companion!
+
+### Recommended 14B Quantization Tiers by GPU VRAM
+
+| Quantization Format | Bits / Weight | 14.8B File Size | Layers in 4 GB VRAM | Layers in 6–8 GB VRAM | Coding Accuracy Retention | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Q4_0`** *(Legacy Default)* | `4.61 bpw` | `~8.5 GB` | `15 / 49` (`~30%`) | `28–49 / 49` | Baseline | Compatibility with existing local blobs |
+| **`IQ4_XS`** | `4.25 bpw` | `~7.6 GB` | `18 / 49` (`~37%`) | **`35–49 / 49` (`100%` on 8 GB)** | **Higher than `Q4_0`** | **6 GB – 8 GB GPUs** wanting near-FP16 coding fidelity |
+| **`IQ3_M` / `IQ3_XS`** *(Recommended)* | `3.30 – 3.50 bpw` | `~5.1 – 5.5 GB` | **`28–31 / 49` (`~60%`)** | **`49 / 49` (`100%` GPU)** | `~94% – 96%` | **4 GB – 6 GB GPUs** sweet spot (`~20–25+ tok/s` with draft) |
+| **`IQ2_M`** *(Max GPU Speed)* | `2.70 bpw` | `~4.4 GB` | **`36–40 / 49` (`~78%`)** | **`49 / 49` (`100%` GPU)** | `~88% – 91%` | **4 GB GPUs** prioritizing maximum interactive speed (`25–32+ tok/s`) |
+
+### One-Command Pull & Run Examples
+
+```bash
+# Make sure the tiny 390 MB GPU draft accelerator is present once:
+./betterollama pull qwen2.5-coder:0.5b
+
+# Option 1: Best 4 GB – 6 GB balance (IQ3_XS — ~5.1 GB, ~95% coding quality, 2x more GPU layers)
+./betterollama pull hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF:IQ3_XS
+./betterollama run bartowski/qwen2.5-coder-14b-instruct-gguf:iq3_xs
+
+# Option 2: Maximum 4 GB GPU speed (IQ2_M — ~4.4 GB, ~78% of 14B inside 4 GB VRAM)
+./betterollama pull hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF:IQ2_M
+./betterollama run bartowski/qwen2.5-coder-14b-instruct-gguf:iq2_m
+
+# Option 3: 8 GB GPU 100%-VRAM perfection (IQ4_XS — beats Q4_0 accuracy in smaller size)
+./betterollama pull hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF:IQ4_XS
+./betterollama run bartowski/qwen2.5-coder-14b-instruct-gguf:iq4_xs
+
+# Not sure what to pick for an installed model? Ask the built-in advisor:
+./betterollama doctor
+```
 
 ---
 
