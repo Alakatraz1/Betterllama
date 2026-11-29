@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "betterollama"
+version = "0.1.0"
+description = "High-velocity heterogeneous GPU/CPU/NVMe LLM inference engine for low-VRAM hardware with zero-copy Ollama compatibility, asymmetric tensor disaggregation, speculative decoding, and OOM-proof elastic memory tiering."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "BetterOllama Contributors" }
+]
+keywords = [
+    "llm",
+    "inference",
+    "ollama",
+    "cuda",
+    "speculative-decoding",
+    "low-vram",
+    "gguf",
+    "heterogeneous-computing",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.scripts]
+betterollama = "betterollama.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

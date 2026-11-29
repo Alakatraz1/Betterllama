@@ -1,0 +1,21 @@
+# Compiled native C++/CUDA backend & third-party vendor trees
+vendor/
+bin/
+build/
+dist/
+*.egg-info/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Model weights & runtime state
+models/
+*.gguf
+*.bin
+*.log
+.betterollama/
