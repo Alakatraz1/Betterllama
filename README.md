@@ -189,7 +189,7 @@ Pull a model (plus its tiny GPU draft accelerator) and start chatting immediatel
 | `./betterollama run <model> [prompt...]` | Start an interactive multi-turn session or execute a one-shot prompt (auto-starts the background daemon and auto-pulls missing models). |
 | `./betterollama list` *(or `ls`, `models`)* | List all installed models (`NAME`, `ID`, `SIZE`, `QUANT`, `MODIFIED`) across `~/.ollama` and `/usr/share/ollama` with zero disk duplication. |
 | `./betterollama ps` | Display currently loaded models in VRAM/RAM, exact `CPU% / GPU%` weight split, active speculative draft model, context size, and `UNTIL` keep-alive timer. |
-| `./betterollama stop [model]` | Immediately unload a model from VRAM & RAM (`--all` unloads all; `--shutdown` stops the background daemon completely). |
+| `./betterollama stop [model]` | Stop the loaded model and terminate the background `betterollama-native` engine completely (`0 MiB` / zero processes left on `nvidia-smi`). |
 | `./betterollama rm <model...>` *(or `delete`)* | Unload if active, delete manifest(s), and run reference-counted garbage collection on unreferenced SHA256 blobs. |
 | `./betterollama cp <src> <dst>` | Create an instant zero-copy tag alias (`0` bytes extra disk space). |
 | `./betterollama show <model>` | Inspect exact GGUF architecture, parameter count, quantization type, bits-per-weight, layer count, and system prompt. |

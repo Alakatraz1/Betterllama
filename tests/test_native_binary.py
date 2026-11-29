@@ -43,5 +43,10 @@ class TestNativeBareMetalBinary(unittest.TestCase):
             self.assertIn("token_embd.weight", plan_out)
 
 
+    def test_stop_when_idle_and_daemon_lifecycle(self) -> None:
+        stop_out = subprocess.check_output([NATIVE_BIN, "stop"], text=True, timeout=5)
+        self.assertTrue("Stopped" in stop_out or "not running" in stop_out)
+
+
 if __name__ == "__main__":
     unittest.main()

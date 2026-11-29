@@ -79,8 +79,9 @@ json plan_to_json(const ExecutionPlan & p) {
 
 } // namespace
 
-NativeHttpDaemon::NativeHttpDaemon(BareMetalEngine & engine, std::string host, int port)
-    : engine_(engine), host_(std::move(host)), port_(port) {}
+NativeHttpDaemon::NativeHttpDaemon(
+    BareMetalEngine & engine, std::string host, int port, bool auto_exit_on_idle)
+    : engine_(engine), host_(std::move(host)), port_(port), auto_exit_on_idle_(auto_exit_on_idle) {}
 
 NativeHttpDaemon::~NativeHttpDaemon() {
     request_stop();
@@ -99,10 +100,24 @@ int NativeHttpDaemon::run_blocking() {
     running_.store(true);
 
     // Background idle keep-alive reaper + 45s non-blocking Anti-Swap HugePage Warmer
+    // When spawned via `--auto-daemon`, automatically terminates the process once idle keep-alive
+    // unloads the model (releasing the ~96 MiB CUDA primary context so nvidia-smi drops to 0 MiB!).
     std::thread reaper([this]() {
+        bool saw_loaded_model = engine_.is_loaded();
+        int  boot_idle_ticks  = 0;
         while (running_.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
+            if (engine_.is_loaded()) {
+                saw_loaded_model = true;
+                boot_idle_ticks  = 0;
+            }
             engine_.maintain_residency();
+            if (auto_exit_on_idle_ && !engine_.is_loaded()) {
+                if (saw_loaded_model || ++boot_idle_ticks >= 90) {
+                    request_stop();
+                    break;
+                }
+            }
         }
     });
 
@@ -230,6 +245,12 @@ int NativeHttpDaemon::run_blocking() {
                                  : "";
         bool stopped = engine_.unload(target);
         res.set_content(json{{"stopped", stopped}}.dump(), "application/json");
+        if (stopped && auto_exit_on_idle_ && !engine_.is_loaded()) {
+            std::thread([this]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                request_stop();
+            }).detach();
+        }
     });
 
     srv.Post("/api/betterollama/shutdown", [this](const httplib::Request &, httplib::Response & res) {

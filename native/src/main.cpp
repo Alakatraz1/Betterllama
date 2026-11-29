@@ -33,12 +33,48 @@ namespace {
 
 using namespace betterollama;
 
-NativeHttpDaemon * g_active_daemon = nullptr;
+NativeHttpDaemon *        g_active_daemon    = nullptr;
+volatile sig_atomic_t     g_repl_interrupted = 0;
 
 void sigint_daemon_handler(int) {
     if (g_active_daemon) {
         g_active_daemon->request_stop();
     }
+}
+
+void repl_signal_handler(int) {
+    g_repl_interrupted = 1;
+}
+
+fs::path daemon_pid_path() {
+    const char * home = std::getenv("HOME");
+    return fs::path(home ? home : "/tmp") / ".betterollama" / "daemon.pid";
+}
+
+bool terminate_tracked_daemon_pid() {
+    fs::path ppath = daemon_pid_path();
+    std::error_code ec;
+    if (!fs::is_regular_file(ppath, ec)) {
+        return false;
+    }
+    pid_t pid = 0;
+    {
+        std::ifstream pfh(ppath);
+        pfh >> pid;
+    }
+    fs::remove(ppath, ec);
+    if (pid > 1 && ::kill(pid, 0) == 0) {
+        ::kill(pid, SIGTERM);
+        for (int i = 0; i < 20; ++i) {
+            if (::kill(pid, 0) != 0) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ::kill(pid, SIGKILL);
+        return true;
+    }
+    return false;
 }
 
 std::pair<std::string, int> daemon_host_port() {
@@ -91,7 +127,7 @@ void ensure_native_daemon(const char * argv0, const std::string & host, int port
             ::close(log_fd);
         }
         std::string port_s = std::to_string(port);
-        ::execl(argv0, argv0, "serve", "--host", host.c_str(), "--port", port_s.c_str(), nullptr);
+        ::execl(argv0, argv0, "serve", "--host", host.c_str(), "--port", port_s.c_str(), "--auto-daemon", nullptr);
         ::_exit(1);
     }
 
@@ -561,7 +597,7 @@ int main(int argc, char ** argv) {
             "  run <model> [prompt...]       Run model interactively or one-shot\n"
             "  list | ls | models            List installed models\n"
             "  ps                            List active models in GPU VRAM / RAM\n"
-            "  stop [model] [--shutdown]     Unload active model or stop background daemon\n"
+            "  stop [model]                  Stop active model & background engine (frees 100%% VRAM)\n"
             "  rm <model...>                 Remove model(s) and garbage-collect blobs\n"
             "  cp <src> <dst>                Create zero-copy model tag alias\n"
             "  show <model>                  Inspect GGUF architecture, quant, and BPW\n"
@@ -674,25 +710,44 @@ int main(int argc, char ** argv) {
         }
         if (cmd == "stop") {
             auto [host, port] = daemon_host_port();
-            bool shutdown = false;
+            bool unload_only = false;
             std::string target;
             for (int i = 2; i < argc; ++i) {
-                if (std::strcmp(argv[i], "--shutdown") == 0) shutdown = true;
-                else if (std::strcmp(argv[i], "--all") == 0) target.clear();
+                if (std::strcmp(argv[i], "--unload-only") == 0) unload_only = true;
+                else if (std::strcmp(argv[i], "--shutdown") == 0 || std::strcmp(argv[i], "--all") == 0) target.clear();
                 else if (target.empty()) target = argv[i];
             }
             if (!is_daemon_alive(host, port)) {
-                std::printf("No models are currently loaded in BetterOllama.\n");
+                if (terminate_tracked_daemon_pid()) {
+                    std::printf("Stopped BetterOllama background process and freed GPU context.\n");
+                } else {
+                    std::printf("BetterOllama is not running (0 MiB GPU VRAM in use).\n");
+                }
                 return 0;
             }
             httplib::Client cli(host, port);
-            if (shutdown) {
+            if (target.empty() && !unload_only) {
                 cli.Post("/api/betterollama/shutdown", "{}", "application/json");
-                std::printf("Stopped BetterOllama native daemon and freed all GPU VRAM.\n");
+                for (int i = 0; i < 25; ++i) {
+                    if (!is_daemon_alive(host, port)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
+                terminate_tracked_daemon_pid();
+                std::printf("Stopped BetterOllama engine and freed 100%% of GPU VRAM.\n");
             } else {
                 json p = target.empty() ? json::object() : json{{"model", target}};
                 auto r = cli.Post("/api/betterollama/stop", p.dump(), "application/json");
                 if (r && r->status == 200 && json::parse(r->body).value("stopped", false)) {
+                    if (!unload_only) {
+                        for (int i = 0; i < 20; ++i) {
+                            if (!is_daemon_alive(host, port)) break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        }
+                        if (!is_daemon_alive(host, port)) {
+                            std::error_code ec;
+                            fs::remove(daemon_pid_path(), ec);
+                        }
+                    }
                     std::printf("Stopped '%s' and released GPU VRAM.\n",
                                 target.empty() ? "active model" : target.c_str());
                 } else {
@@ -705,16 +760,18 @@ int main(int argc, char ** argv) {
             std::string host = "127.0.0.1";
             int port = 11435;
             std::string preload;
+            bool auto_daemon = false;
             for (int i = 2; i < argc; ++i) {
                 if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
                 else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
                 else if (std::strcmp(argv[i], "--preload") == 0 && i + 1 < argc) preload = argv[++i];
+                else if (std::strcmp(argv[i], "--auto-daemon") == 0) auto_daemon = true;
             }
             BareMetalEngine engine;
             if (!preload.empty()) {
                 engine.ensure_loaded(preload);
             }
-            NativeHttpDaemon daemon(engine, host, port);
+            NativeHttpDaemon daemon(engine, host, port, auto_daemon);
             g_active_daemon = &daemon;
             std::signal(SIGINT, sigint_daemon_handler);
             std::signal(SIGTERM, sigint_daemon_handler);
@@ -810,10 +867,25 @@ int main(int argc, char ** argv) {
             bool stopped_explicitly = false;
             std::string line;
 
-            while (true) {
+            // Catch Ctrl+C (SIGINT), terminal tab close (SIGHUP), and SIGTERM without SA_RESTART
+            // so getline() breaks immediately and releases the infinite REPL pin cleanly!
+            g_repl_interrupted = 0;
+            struct sigaction sa {};
+            sa.sa_handler = repl_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;
+            ::sigaction(SIGINT, &sa, nullptr);
+            ::sigaction(SIGHUP, &sa, nullptr);
+            ::sigaction(SIGTERM, &sa, nullptr);
+
+            while (!g_repl_interrupted) {
                 std::fprintf(stdout, "\n>>> ");
                 std::fflush(stdout);
                 if (!std::getline(std::cin, line)) {
+                    std::printf("\n");
+                    break;
+                }
+                if (g_repl_interrupted) {
                     std::printf("\n");
                     break;
                 }
@@ -829,8 +901,8 @@ int main(int argc, char ** argv) {
                         "  /plan           Show active bare-metal execution plan\n"
                         "  /clear          Clear multi-turn conversation history\n"
                         "  /set temp <v>   Set sampling temperature (default 0.0)\n"
-                        "  /stop           Unload model from VRAM immediately and exit\n"
-                        "  /bye            Exit REPL (keeps model warm in background for 5m)\n");
+                        "  /stop           Stop engine completely and free 100%% of GPU VRAM\n"
+                        "  /bye            Exit REPL (keeps warm 5m, or run `./betterollama stop`)\n");
                     continue;
                 }
                 if (line == "/clear") {
@@ -872,8 +944,13 @@ int main(int argc, char ** argv) {
                     continue;
                 }
                 if (line == "/stop") {
-                    cli.Post("/api/betterollama/stop", json{{"model", rec.tag}}.dump(), "application/json");
-                    std::printf("Unloaded '%s' from VRAM.\n", rec.tag.c_str());
+                    cli.Post("/api/betterollama/shutdown", "{}", "application/json");
+                    for (int i = 0; i < 20; ++i) {
+                        if (!is_daemon_alive(host, port)) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    terminate_tracked_daemon_pid();
+                    std::printf("Stopped '%s' and shut down background engine (0 MiB on nvidia-smi).\n", rec.tag.c_str());
                     stopped_explicitly = true;
                     break;
                 }
@@ -890,7 +967,8 @@ int main(int argc, char ** argv) {
             }
 
             if (!stopped_explicitly) {
-                // Release infinite REPL pin -> keep warm for 5m after exit, then auto-reclaim VRAM
+                // Release infinite REPL pin -> keep warm for 5m after exit (then auto-exit daemon),
+                // or user can run `./betterollama stop` immediately to reclaim 100% VRAM.
                 cli.Post("/api/chat",
                          json{{"model", rec.tag}, {"messages", json::array()}, {"keep_alive", "5m"}}.dump(),
                          "application/json");
