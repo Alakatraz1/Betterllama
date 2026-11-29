@@ -23,6 +23,16 @@ class TestNativeBareMetalBinary(unittest.TestCase):
     def test_list_and_plan(self) -> None:
         ls_out = subprocess.check_output([NATIVE_BIN, "list"], text=True, timeout=5)
         self.assertIn("NAME", ls_out)
+        if "Qwen3-Coder-30B-A3B" in ls_out:
+            plan_out = subprocess.check_output(
+                [NATIVE_BIN, "plan", "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-IQ2_M"],
+                text=True,
+                timeout=5,
+            )
+            self.assertIn("Zipfian GPU Hot-Expert Cache", plan_out)
+            self.assertIn("MoE-HotCache=", plan_out)
+            self.assertIn("vram-ram-hybrid", plan_out)
+            self.assertIn("2 MiB HugePages", plan_out)
         if "qwen2.5-coder:14b-instruct-q4_0" in ls_out:
             plan_out = subprocess.check_output(
                 [NATIVE_BIN, "plan", "qwen2.5-coder:14b-instruct-q4_0"],

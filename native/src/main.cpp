@@ -133,7 +133,7 @@ std::string human_age(int64_t mtime_epoch) {
 std::string human_until(double sec) {
     int s = static_cast<int>(std::lround(sec));
     if (s <= 0) return "expiring";
-    if (s > 86400 * 30) return "forever";
+    if (s > 86400 * 30) return "pinned (REPL)";
     if (s < 60) return std::to_string(s) + " seconds from now";
     int m = s / 60;
     if (m < 60) return std::to_string(m) + (m == 1 ? " minute from now" : " minutes from now");
@@ -183,9 +183,12 @@ int cmd_ps() {
         std::string proc  = m.value("processor", "-");
         std::string spec  = m.value("betterollama_speculative", "none");
         std::string dft   = m.value("betterollama_draft_model", "");
+        int moe_mib       = m.value("betterollama_moe_cache_mib", 0);
         if (!dft.empty()) {
             auto c = dft.rfind(':');
             spec = "draft(" + ((c != std::string::npos) ? dft.substr(c + 1) : dft) + ")";
+        } else if (moe_mib > 0) {
+            spec = "moe-gpu(" + std::to_string(moe_mib) + "M)";
         }
         int ctx = m.value("context_length", 0);
         std::string until = human_until(m.value("expires_in_seconds", 0.0));
@@ -198,7 +201,7 @@ int cmd_ps() {
 int cmd_status() {
     auto snap = capture_system_snapshot();
     auto [host, port] = daemon_host_port();
-    std::printf("BetterOllama v0.2.0 (Native C++20 + CUDA SASS Engine) — Hardware Audit\n");
+    std::printf("BetterOllama v0.3.0 (Native C++20 + CUDA SASS Engine) — Hardware Audit\n");
     std::printf("======================================================================\n");
     std::printf("CPU Model        : %s\n", snap.cpu.model_name.c_str());
     std::printf("CPU Cores        : %d physical / %d logical (Affinity Mask: 0x%s)\n",
@@ -257,7 +260,10 @@ int cmd_doctor(const std::string & model_arg) {
     if (target.has_value()) {
         auto prof  = inspect_gguf_fast(target->gguf_path);
         auto draft = find_compatible_draft_model(*target, prof);
-        if (draft.has_value()) {
+        if (prof.is_moe()) {
+            std::printf("[OK] Sparse MoE Architecture (%d experts, %d active/tok): Zipfian GPU Hot-Expert Cache + Zen 3 Co-Execution active.\n",
+                        prof.expert_count, prof.expert_used_count);
+        } else if (draft.has_value()) {
             std::printf("[OK] GPU Speculative Draft Companion: '%s' paired with '%s'.\n",
                         draft->tag.c_str(), target->tag.c_str());
         } else {
@@ -293,13 +299,19 @@ int cmd_plan(const std::string & model_arg, int ctx) {
                 static_cast<double>(prof.total_parameters) / 1e9, prof.block_count,
                 prof.dominant_quant.c_str(), prof.bits_per_weight());
     std::printf("Memory Tier Mode : %s (%s)\n", plan.tier_mode.c_str(), plan.tier_reason.c_str());
-    std::printf("GPU Layer Split  : %d/%d layers (%.1f%% weights on GPU)\n",
+    std::printf("GPU Layer Split  : %d/%d layers (%.1f%% effective weights on GPU)\n",
                 plan.n_gpu_layers, plan.total_layers, plan.gpu_weight_pct);
-    std::printf("VRAM Allocation  : %.0f MiB total [Weights=%.0f MiB | Draft=%.0f MiB | KV(%s)=%.0f MiB | Scratch=%.0f MiB]\n",
-                plan.est_vram_mib, plan.est_weights_mib, plan.est_draft_mib,
-                plan.kv_type.c_str(), plan.est_kv_mib, plan.est_compute_mib);
+    if (plan.est_moe_cache_mib > 0.5) {
+        std::printf("VRAM Allocation  : %.0f MiB total [Backbone=%.0f MiB | MoE-HotCache=%.0f MiB | KV(%s)=%.0f MiB | Scratch=%.0f MiB]\n",
+                    plan.est_vram_mib, plan.est_weights_mib, plan.est_moe_cache_mib,
+                    plan.kv_type.c_str(), plan.est_kv_mib, plan.est_compute_mib);
+    } else {
+        std::printf("VRAM Allocation  : %.0f MiB total [Weights=%.0f MiB | Draft=%.0f MiB | KV(%s)=%.0f MiB | Scratch=%.0f MiB]\n",
+                    plan.est_vram_mib, plan.est_weights_mib, plan.est_draft_mib,
+                    plan.kv_type.c_str(), plan.est_kv_mib, plan.est_compute_mib);
+    }
     std::printf("Speculative Mode : %s%s\n",
-                plan.speculative_mode.c_str(),
+                (plan.moe_cache_mib > 0 && plan.speculative_mode == "none") ? "moe-cuda-graph" : plan.speculative_mode.c_str(),
                 plan.draft_tag.empty() ? "" : (" (Draft='" + plan.draft_tag + "')").c_str());
     std::printf("\nResearch & Bare-Metal Optimizations Engaged:\n");
     for (size_t i = 0; i < plan.optimizations.size(); ++i) {
@@ -315,7 +327,8 @@ std::string stream_daemon_chat(
     const json &        messages,
     float               temperature,
     int                 num_predict,
-    bool                show_stats) {
+    bool                show_stats,
+    const std::string & keep_alive = "5m") {
 
     httplib::Client cli(host, port);
     cli.set_connection_timeout(10, 0);
@@ -325,6 +338,7 @@ std::string stream_daemon_chat(
         {"model", model},
         {"messages", messages},
         {"stream", true},
+        {"keep_alive", keep_alive},
         {"options", {{"temperature", temperature}, {"num_predict", num_predict}}},
     };
 
@@ -438,8 +452,15 @@ int cmd_bench(const std::string & model_arg, int num_predict, bool skip_stock) {
         ocli.set_connection_timeout(5, 0);
         ocli.set_read_timeout(300, 0);
 
-        json warm = {{"model", model_arg}, {"prompt", "Hi"}, {"stream", false}, {"options", {{"num_predict", 2}, {"temperature", 0}}}};
-        if (auto wres = ocli.Post("/api/generate", warm.dump(), "application/json"); wres && wres->status == 200) {
+        std::string stock_name = model_arg;
+        json warm = {{"model", stock_name}, {"prompt", "Hi"}, {"stream", false}, {"options", {{"num_predict", 2}, {"temperature", 0}}}};
+        auto wres = ocli.Post("/api/generate", warm.dump(), "application/json");
+        if ((!wres || wres->status != 200) && model_arg.find('/') != std::string::npos && model_arg.rfind("hf.co/", 0) != 0) {
+            stock_name = "hf.co/" + model_arg;
+            warm["model"] = stock_name;
+            wres = ocli.Post("/api/generate", warm.dump(), "application/json");
+        }
+        if (wres && wres->status == 200) {
             for (const auto & tk : tasks) {
                 std::atomic<bool> samp_run{true};
                 int peak_u = 0;
@@ -455,7 +476,7 @@ int cmd_bench(const std::string & model_arg, int num_predict, bool skip_stock) {
                     }
                 });
 
-                json req = {{"model", model_arg}, {"prompt", tk.prompt}, {"stream", false}, {"options", {{"num_predict", num_predict}, {"temperature", 0}}}};
+                json req = {{"model", stock_name}, {"prompt", tk.prompt}, {"stream", false}, {"options", {{"num_predict", num_predict}, {"temperature", 0}}}};
                 auto res = ocli.Post("/api/generate", req.dump(), "application/json");
                 samp_run.store(false);
                 sampler.join();
@@ -469,7 +490,7 @@ int cmd_bench(const std::string & model_arg, int num_predict, bool skip_stock) {
                     rows.push_back(Row{"Stock Ollama", tk.name, ec / es, pc / ps, peak_u, peak_p});
                 }
             }
-            json unl = {{"model", model_arg}, {"keep_alive", 0}};
+            json unl = {{"model", stock_name}, {"keep_alive", 0}};
             ocli.Post("/api/generate", unl.dump(), "application/json");
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
         }
@@ -503,8 +524,9 @@ int cmd_bench(const std::string & model_arg, int num_predict, bool skip_stock) {
             samp_run.store(false);
             sampler.join();
 
+            const std::string mode_tag = (plan.moe_cache_mib > 0) ? "moe-gpu" : plan.speculative_mode;
             rows.push_back(Row{
-                "BetterLlama C++ (" + plan.speculative_mode + ")",
+                "BetterLlama C++ (" + mode_tag + ")",
                 tk.name,
                 tm.tokens_per_sec(),
                 tm.prompt_tokens_per_sec(),
@@ -532,7 +554,7 @@ int cmd_bench(const std::string & model_arg, int num_predict, bool skip_stock) {
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::printf(
-            "BetterOllama v0.2.0 — Bare-Metal C++20 + CUDA SASS LLM Runtime\n"
+            "BetterOllama v0.3.0 — Bare-Metal C++20 + CUDA SASS LLM Runtime\n"
             "Usage: betterollama <command> [args...]\n\n"
             "Drop-in Commands:\n"
             "  pull <model> [--with-draft]   Download model from registry.ollama.ai or hf.co\n"
@@ -555,7 +577,7 @@ int main(int argc, char ** argv) {
     const std::string cmd = argv[1];
     try {
         if (cmd == "-v" || cmd == "--version" || cmd == "version") {
-            std::printf("betterollama version 0.2.0 (native C++20/CUDA)\n");
+            std::printf("betterollama version 0.3.0 (native C++20/CUDA)\n");
             return 0;
         }
         if (cmd == "-h" || cmd == "--help" || cmd == "help") {
@@ -744,20 +766,29 @@ int main(int argc, char ** argv) {
             httplib::Client cli(host, port);
             cli.set_connection_timeout(10, 0);
             cli.set_read_timeout(180, 0);
-            cli.Post("/api/chat", json{{"model", rec.tag}, {"messages", json::array()}}.dump(), "application/json");
+            const std::string session_ka = prompt_words.empty() ? "-1" : "5m";
+            cli.Post("/api/chat",
+                     json{{"model", rec.tag}, {"messages", json::array()}, {"keep_alive", session_ka}}.dump(),
+                     "application/json");
 
             if (auto st = cli.Get("/api/betterollama/status"); st && st->status == 200) {
                 auto sj = json::parse(st->body, nullptr, false);
                 if (!sj.is_discarded() && sj["plan"].is_object()) {
                     const auto & pl = sj["plan"];
                     std::string dtag = pl.value("draft_tag", "");
+                    int moe_mib      = pl.value("moe_cache_mib", 0);
+                    std::string mode_label = pl.value("speculative_active", "none");
+                    if (moe_mib > 0) {
+                        mode_label = "MoE Hot-Expert GPU Cache (" + std::to_string(moe_mib) + " MiB)";
+                    } else if (!dtag.empty()) {
+                        mode_label += " (" + dtag + ")";
+                    }
                     std::fprintf(stderr,
-                                 "[BetterOllama C++20/CUDA] Ready '%s' | GPU Layers: %d/%d | Speculative: %s%s\n",
+                                 "[BetterOllama C++20/CUDA] Ready '%s' | GPU Layers: %d/%d | Accel: %s\n",
                                  rec.tag.c_str(),
                                  pl.value("n_gpu_layers", 0),
                                  pl.value("total_layers", 0),
-                                 pl.value("speculative_active", "none").c_str(),
-                                 dtag.empty() ? "" : (" (" + dtag + ")").c_str());
+                                 mode_label.c_str());
                 }
             }
 
@@ -769,13 +800,14 @@ int main(int argc, char ** argv) {
                 }
                 stream_daemon_chat(host, port, rec.tag,
                                    json::array({{{"role", "user"}, {"content", joined}}}),
-                                   temperature, num_predict, true);
+                                   temperature, num_predict, true, "5m");
                 return 0;
             }
 
-            std::fprintf(stderr, "Interactive mode (commands: /? /stats /ps /plan /gpu /clear /set temp <v> /stop /bye):\n");
+            std::fprintf(stderr, "Interactive mode (pinned in VRAM/RAM until exit — commands: /? /stats /ps /plan /gpu /clear /set temp <v> /stop /bye):\n");
             json history = json::array();
             bool show_stats = true;
+            bool stopped_explicitly = false;
             std::string line;
 
             while (true) {
@@ -842,6 +874,7 @@ int main(int argc, char ** argv) {
                 if (line == "/stop") {
                     cli.Post("/api/betterollama/stop", json{{"model", rec.tag}}.dump(), "application/json");
                     std::printf("Unloaded '%s' from VRAM.\n", rec.tag.c_str());
+                    stopped_explicitly = true;
                     break;
                 }
                 if (line.rfind("/set temp ", 0) == 0) {
@@ -852,8 +885,15 @@ int main(int argc, char ** argv) {
 
                 history.push_back({{"role", "user"}, {"content", line}});
                 std::string reply = stream_daemon_chat(
-                    host, port, rec.tag, history, temperature, num_predict, show_stats);
+                    host, port, rec.tag, history, temperature, num_predict, show_stats, "-1");
                 history.push_back({{"role", "assistant"}, {"content", reply}});
+            }
+
+            if (!stopped_explicitly) {
+                // Release infinite REPL pin -> keep warm for 5m after exit, then auto-reclaim VRAM
+                cli.Post("/api/chat",
+                         json{{"model", rec.tag}, {"messages", json::array()}, {"keep_alive", "5m"}}.dump(),
+                         "application/json");
             }
             return 0;
         }

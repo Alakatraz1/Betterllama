@@ -43,15 +43,19 @@ struct ExecutionPlan {
     int                      decode_threads   = 6;
     std::vector<int>         physical_cores;
     std::string              cpu_mask_hex;
-    bool                     use_mmap         = true;
-    FadvisePolicy            fadvise_policy   = FadvisePolicy::RamResident;
+    bool                     use_mmap            = true;
+    FadvisePolicy            fadvise_policy      = FadvisePolicy::RamResident;
     std::vector<std::string> tensor_overrides;
-    double                   est_vram_mib     = 0.0;
-    double                   est_weights_mib  = 0.0;
-    double                   est_draft_mib    = 0.0;
-    double                   est_kv_mib       = 0.0;
-    double                   est_compute_mib  = 0.0;
-    double                   gpu_weight_pct   = 0.0;
+    int                      moe_cache_mib       = 0;
+    float                    moe_cache_cpu_share = 1.0f;
+    int                      n_cpu_moe           = 0;
+    double                   est_vram_mib        = 0.0;
+    double                   est_weights_mib     = 0.0;
+    double                   est_moe_cache_mib   = 0.0;
+    double                   est_draft_mib       = 0.0;
+    double                   est_kv_mib          = 0.0;
+    double                   est_compute_mib     = 0.0;
+    double                   gpu_weight_pct      = 0.0;
     std::vector<std::string> optimizations;
 };
 

@@ -22,6 +22,11 @@ bool apply_gguf_fadvise(const std::string & path, FadvisePolicy policy) noexcept
 // eliminating 99.8% of x86-64 4 KiB L2 DTLB page-walk stalls on 6+ GiB weights.
 size_t promote_process_mappings_to_hugepages(bool include_willneed = true) noexcept;
 
+// Lightweight background page-warmer (`MADV_WILLNEED` + 2 MiB HugePage PTE `Accessed` bit refresh)
+// preventing Linux MGLRU / `kswapd` from evicting or swapping out active GGUF weight pages
+// during extended (30+ min) interactive idle periods.
+size_t keep_process_mappings_warm(const std::string & gguf_path) noexcept;
+
 // Pin calling thread (or process) strictly to the specified physical core IDs.
 bool pin_process_to_physical_cores(const std::vector<int> & core_ids) noexcept;
 

@@ -153,6 +153,7 @@ struct BareMetalEngine::Impl {
     size_t                       hugepage_bytes = 0;
     float                        ema_accept_rate = 0.80f;
     std::chrono::steady_clock::time_point expires_at{};
+    std::chrono::steady_clock::time_point last_warm_at{};
 
     void reset() {
         nvme_prefetcher.stop();
@@ -238,6 +239,32 @@ void BareMetalEngine::check_idle_expiry() {
         active_requests_.load() == 0 &&
         std::chrono::steady_clock::now() >= pimpl_->expires_at) {
         unload();
+    }
+}
+
+void BareMetalEngine::maintain_residency() noexcept {
+    // Non-blocking try_lock so background maintenance NEVER delays incoming user inference!
+    std::unique_lock<std::recursive_mutex> lk(mutex_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!pimpl_->active_plan.has_value() || active_requests_.load() > 0) {
+        return;
+    }
+    if (now >= pimpl_->expires_at) {
+        unload();
+        return;
+    }
+    if (pimpl_->active_plan->fadvise_policy == FadvisePolicy::RamResident) {
+        const double since_warm = std::chrono::duration<double>(now - pimpl_->last_warm_at).count();
+        if (since_warm >= 45.0) {
+            pimpl_->last_warm_at = now;
+            keep_process_mappings_warm(pimpl_->active_plan->target_gguf);
+            if (!pimpl_->active_plan->draft_gguf.empty()) {
+                keep_process_mappings_warm(pimpl_->active_plan->draft_gguf);
+            }
+        }
     }
 }
 
@@ -331,10 +358,27 @@ const ExecutionPlan & BareMetalEngine::ensure_loaded(
             "--threads-batch", std::to_string(plan.decode_threads),
             "--cpu-mask", mask16,
             "--cpu-strict", "1",
+            "-fit", "off",
         };
-        for (const auto & ot : plan.tensor_overrides) {
+        if (!plan.tensor_overrides.empty()) {
+            std::string joined_ot;
+            for (size_t i = 0; i < plan.tensor_overrides.size(); ++i) {
+                if (i > 0) joined_ot += ",";
+                joined_ot += plan.tensor_overrides[i];
+            }
             arg_strs.push_back("--override-tensor");
-            arg_strs.push_back(ot);
+            arg_strs.push_back(joined_ot);
+        }
+        if (plan.moe_cache_mib > 0) {
+            char share_buf[32];
+            std::snprintf(share_buf, sizeof(share_buf), "%.2f", plan.moe_cache_cpu_share);
+            arg_strs.push_back("--moe-cache-mib");
+            arg_strs.push_back(std::to_string(plan.moe_cache_mib));
+            arg_strs.push_back("--moe-cache-cpu-share");
+            arg_strs.push_back(share_buf);
+        } else if (plan.n_cpu_moe > 0) {
+            arg_strs.push_back("--n-cpu-moe");
+            arg_strs.push_back(std::to_string(plan.n_cpu_moe));
         }
 
         std::vector<char *> argv_ptrs;
@@ -347,12 +391,20 @@ const ExecutionPlan & BareMetalEngine::ensure_loaded(
                 static_cast<int>(argv_ptrs.size()), argv_ptrs.data(), tparams, LLAMA_EXAMPLE_COMMON)) {
             throw std::runtime_error("Failed to configure target engine parameters.");
         }
-        tparams.warmup                = false;
-        // Enable multi-token logits extraction for parallel batch verification!
-        tparams.n_outputs_max         = std::max(32, plan.draft_max + 4);
-        tparams.n_outputs_max_per_seq = tparams.n_outputs_max;
+        tparams.warmup = false;
+        // Single-token CUDA-Graph fast path (`max_out=2`) when non-speculative (e.g. sparse MoE),
+        // or multi-token logits extraction (`>=16`) for parallel speculative verification!
+        const int max_out = (plan.speculative_mode == "none") ? 2 : std::max(16, plan.draft_max + 4);
+        tparams.n_outputs_max         = max_out;
+        tparams.n_outputs_max_per_seq = max_out;
 
-        auto tgt_res = common_init_from_params(tparams);
+        common_init_result_ptr tgt_res;
+        try {
+            tgt_res = common_init_from_params(tparams);
+        } catch (...) {
+            pimpl_->reset();
+            continue;
+        }
         if (!tgt_res || !tgt_res->model() || !tgt_res->context()) {
             pimpl_->reset();
             continue; // Auto-Heal steps down VRAM budget and retries!
@@ -371,6 +423,7 @@ const ExecutionPlan & BareMetalEngine::ensure_loaded(
                 "--cache-type-v", "q8_0",
                 "--flash-attn", "on",
                 "--threads", std::to_string(std::max(1, plan.decode_threads / 2)),
+                "-fit", "off",
             };
             std::vector<char *> d_ptrs;
             for (auto & s : d_args) {
@@ -423,6 +476,7 @@ const ExecutionPlan & BareMetalEngine::ensure_loaded(
         pimpl_->active_prof     = tprof;
         pimpl_->active_plan     = plan;
         pimpl_->ema_accept_rate = 0.80f;
+        pimpl_->last_warm_at    = std::chrono::steady_clock::now();
         touch_keep_alive(keep_alive_sec);
         return *pimpl_->active_plan;
     }

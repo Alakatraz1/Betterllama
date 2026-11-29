@@ -105,6 +105,7 @@ public:
     void touch_keep_alive(double keep_alive_sec);
     double expires_in_seconds() const noexcept;
     void check_idle_expiry();
+    void maintain_residency() noexcept;
 
     std::optional<LocalModelRecord> active_record() const;
     std::optional<ExecutionPlan>    active_plan() const;

@@ -78,6 +78,72 @@ size_t promote_process_mappings_to_hugepages(bool include_willneed) noexcept {
     return promoted_bytes;
 }
 
+size_t keep_process_mappings_warm(const std::string & gguf_path) noexcept {
+    if (gguf_path.empty()) {
+        return 0;
+    }
+
+    // Check `/proc/meminfo` so we only warm pages when >= 600 MiB free/reclaimable headroom exists
+    {
+        std::ifstream mi("/proc/meminfo");
+        std::string mline;
+        while (std::getline(mi, mline)) {
+            if (mline.rfind("MemAvailable:", 0) == 0) {
+                unsigned long long kb = 0;
+                if (std::sscanf(mline.c_str() + 13, "%llu", &kb) == 1 && kb < 600ULL * 1024ULL) {
+                    return 0;
+                }
+                break;
+            }
+        }
+    }
+
+    // Trigger asynchronous kernel readahead for any clean GGUF pages reclaimed while idle
+    apply_gguf_fadvise(gguf_path, FadvisePolicy::RamResident);
+
+    std::string base = gguf_path;
+    auto slash = base.rfind('/');
+    if (slash != std::string::npos && slash + 1 < base.size()) {
+        base = base.substr(slash + 1);
+    }
+
+    std::ifstream maps("/proc/self/maps");
+    if (!maps.is_open()) {
+        return 0;
+    }
+
+    size_t warmed_bytes = 0;
+    volatile uint8_t acc_sink = 0;
+    constexpr size_t kHugePageStride = 2ULL * 1024 * 1024; // 2 MiB stride (~0.3 ms total for 10 GiB)
+    std::string line;
+
+    while (std::getline(maps, line)) {
+        if (line.find(base) == std::string::npos) {
+            continue;
+        }
+        uintptr_t start = 0;
+        uintptr_t end   = 0;
+        char      perms[8] = {0};
+        if (std::sscanf(line.c_str(), "%lx-%lx %7s", &start, &end, perms) != 3) {
+            continue;
+        }
+        if (end <= start || perms[0] != 'r') {
+            continue;
+        }
+
+        const size_t len = static_cast<size_t>(end - start);
+        ::madvise(reinterpret_cast<void *>(start), len, MADV_WILLNEED);
+
+        const volatile uint8_t * ptr = reinterpret_cast<const volatile uint8_t *>(start);
+        for (size_t off = 0; off < len; off += kHugePageStride) {
+            acc_sink ^= ptr[off];
+        }
+        warmed_bytes += len;
+    }
+    (void) acc_sink;
+    return warmed_bytes;
+}
+
 bool pin_process_to_physical_cores(const std::vector<int> & core_ids) noexcept {
     if (core_ids.empty()) {
         return false;

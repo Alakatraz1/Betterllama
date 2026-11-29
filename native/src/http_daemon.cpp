@@ -65,6 +65,8 @@ json plan_to_json(const ExecutionPlan & p) {
         {"kv_type", p.kv_type},
         {"n_gpu_layers", p.n_gpu_layers},
         {"total_layers", p.total_layers},
+        {"moe_cache_mib", p.moe_cache_mib},
+        {"n_cpu_moe", p.n_cpu_moe},
         {"speculative_active", p.speculative_mode},
         {"draft_max", p.draft_max},
         {"decode_threads", p.decode_threads},
@@ -96,11 +98,11 @@ int NativeHttpDaemon::run_blocking() {
     server_ptr_ = &srv;
     running_.store(true);
 
-    // Background idle keep-alive reaper
+    // Background idle keep-alive reaper + 45s non-blocking Anti-Swap HugePage Warmer
     std::thread reaper([this]() {
         while (running_.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
-            engine_.check_idle_expiry();
+            engine_.maintain_residency();
         }
     });
 
@@ -109,7 +111,7 @@ int NativeHttpDaemon::run_blocking() {
     });
 
     srv.Get("/api/version", [](const httplib::Request &, httplib::Response & res) {
-        json out = {{"version", "betterollama-native-0.2.0"}};
+        json out = {{"version", "betterollama-native-0.3.0"}};
         res.set_content(out.dump(), "application/json");
     });
 
@@ -174,6 +176,7 @@ int NativeHttpDaemon::run_blocking() {
             {"processor", std::to_string(cpu_pct) + "%/" + std::to_string(gpu_pct) + "% CPU/GPU"},
             {"betterollama_speculative", plan->speculative_mode},
             {"betterollama_draft_model", plan->draft_tag},
+            {"betterollama_moe_cache_mib", plan->moe_cache_mib},
             {"betterollama_gpu_layers", std::to_string(plan->n_gpu_layers) + "/" + std::to_string(plan->total_layers)},
             {"betterollama_avg_tps", engine_.avg_tps()},
         };

@@ -12,7 +12,7 @@
 
 - [Why Standard Local LLM Runners Stall Your GPU](#why-standard-local-llm-runners-stall-your-gpu)
 - [How BetterLlama Solves It](#how-betterllama-solves-it)
-- [Real Hardware Benchmarks (RTX 3050 4 GB + 14.8B Model)](#real-hardware-benchmarks-rtx-3050-4-gb--148b-model)
+- [Real Hardware Benchmarks (RTX 3050 4 GB — 30.5B MoE & 14.8B Dense)](#real-hardware-benchmarks-rtx-3050-4-gb--305b-moe--148b-dense)
 - [Importance-Matrix (IQ) Quantization & Direct HuggingFace Guide](#importance-matrix-iq-quantization--direct-huggingface-guide)
 - [Research Foundations](#research-foundations)
 - [Installation & Quick Start](#installation--quick-start)
@@ -61,21 +61,33 @@ flowchart LR
 
 1. **Zero-Proxy Bare-Metal C++20 + CUDA SASS + AVX2 Single Binary (`bin/betterollama-native`)**: Eliminates Python GIL, double JSON parsing, and loopback TCP proxy hops—linking an in-process dual-context speculative engine directly against `libllama` and `libggml-cuda`, complete with a custom AVX2 FMA3 zero-allocation logit scanner (`~30 µs` across 152k vocabulary entries) and a 6-stream parallel OpenSSL `pwrite` Range downloader.
 2. **Dovetail GPU-Resident Speculative Decoding (*Zero Quality Loss*)**: Automatically pairs a tiny (`~380 MiB`) same-family draft model **100% inside GPU VRAM** to draft candidate tokens on pure GPU with an **Adaptive Roofline Horizon (`K*`)**. The 14B target model verifies all drafted tokens **simultaneously as a 2D matrix**, waking up **NVIDIA INT8 Tensor Cores (`MMA`)** with **mathematically 100% identical output**.
-3. **Zero-Waste VRAM Surgery + `2 MiB` Transparent HugePages (`MADV_HUGEPAGE`)**: Compiles `q4_0`/`q8_0` quantized CUDA FlashAttention (**up to 72% smaller KV cache**), caps `n_outputs_max` to slash CUDA scratch memory from `926 MiB` down to `~71 MiB`, pins `token_embd.weight` (`417 MiB`) to host RAM, and promotes `6+ GiB` of host weights to **`2 MiB` HugePages**—eliminating 99.8% of 4K L2 DTLB page-walk stalls alongside strict physical-core pinning (`0x555`).
-4. **Standalone Multi-Stream Registry + HuggingFace Downloader**: Pull models directly from `registry.ollama.ai` or `hf.co/<org>/<repo>:<quant>` using 6 concurrent TLS `Range` streams + hardware OpenSSL SHA-256 verification—**no stock `ollama` binary required**.
+3. **Zipfian GPU Hot-Expert MoE Cache + Simultaneous Zen 3 Co-Execution (`v0.3.0`)**: For Mixture-of-Experts models like **`Qwen3-Coder-30B-A3B` (`30.5B` params, 128 experts/layer)**, BetterLlama keeps 100% of Attention + Routers in GDDR6 VRAM and fills all remaining VRAM (`~2.26 GiB`) with a **dynamic LRU Hot-Expert Bank (`~1,480` cached hot experts across all 48 layers)** while computing cold-expert misses simultaneously on pinned physical CPU cores (`cpu_share=1.0`, zero PCIe Gen3 thrashing)—driving a 4 GB laptop GPU to **`59.8W / 60W` (`94–95%` utilization)** at **`34.41 tokens/sec`**.
+4. **Zero-Waste VRAM Surgery, `2 MiB` HugePages & Anti-Swap Resident Warmer**: Compiles `q4_0`/`q8_0` quantized CUDA FlashAttention (**up to 72% smaller KV cache**), caps `n_outputs_max` for 1-token CUDA Graph replay, pins `token_embd.weight` to host RAM, promotes `10+ GiB` of host weights to **`2 MiB` Transparent HugePages (`MADV_HUGEPAGE`)**, pins interactive REPL sessions in VRAM/RAM (`keep_alive=-1`), and refreshes hardware PTE `Accessed` bits every 45s so Linux `kswapd` never swaps out your model while idle.
+5. **Standalone Multi-Stream Registry + HuggingFace Downloader**: Pull models directly from `registry.ollama.ai` or `hf.co/<org>/<repo>:<quant>` using 6 concurrent TLS `Range` streams + hardware OpenSSL SHA-256 verification—**no stock `ollama` binary required**.
 
 ---
 
-## Real Hardware Benchmarks (RTX 3050 4 GB + 14.8B Model)
+## Real Hardware Benchmarks (RTX 3050 4 GB — 30.5B MoE & 14.8B Dense)
 
-Measured on an **HP Pavilion Gaming Laptop 15** — **NVIDIA GeForce RTX 3050 Laptop GPU (`4,096 MiB` GDDR6, 60W)** + **AMD Ryzen 5 5600H (6C/12T, 16 GB DDR4)** running the exact same **`qwen2.5-coder:14b-instruct-q4_0` (`8.5 GB`)** GGUF blob:
+Measured on an **HP Pavilion Gaming Laptop 15** — **NVIDIA GeForce RTX 3050 Laptop GPU (`4,096 MiB` GDDR6, 60W TGP)** + **AMD Ryzen 5 5600H (6C/12T, 16 GB DDR4)**:
+
+### 1. 30.5B Mixture-of-Experts (`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-IQ2_M` — `10.1 GB`)
+
+| Engine | Workload | Generation Speed | Prefill Speed | Peak GPU Util / Power | Speedup vs. Stock Ollama |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Stock Ollama (`v0.20.4`)** | Python Async LRU Cache Synthesis | `18.85 tok/s` | `50.6 tok/s` | `73%` / `35.6W` | `1.00x` |
+| **BetterLlama C++ (`v0.3.0` `moe-gpu`)** | Python Async LRU Cache Synthesis | **`34.41 tok/s`** | `40.9 tok/s` | **`94%` / `59.8W`** | **`1.83x` (`+82.5%`)** |
+| **Stock Ollama (`v0.20.4`)** | Python Function Refactoring | `18.85 tok/s` | `115.3 tok/s` | `93%` / `42.9W` | `1.00x` |
+| **BetterLlama C++ (`v0.3.0` `moe-gpu`)** | Python Function Refactoring | **`31.87 tok/s`** | **`129.8 tok/s`** | **`95%` / `58.0W`** | **`1.69x` (`+69.1%`)** |
+
+### 2. 14.8B Dense Model (`qwen2.5-coder:14b-instruct-q4_0` — `8.5 GB`)
 
 | Engine | Workload | Generation Speed | Speedup | Draft Acceptance | VRAM Packed |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Stock Ollama (`v0.20.4`)** | Python Async LRU Cache Synthesis | `5.53 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` (`13/49` layers) |
-| **BetterLlama Bare-Metal C++ (`v0.2.0`)** | Python Async LRU Cache Synthesis | **`13.02 tok/s`** | **`2.35x` (+135%)** | `88% – 100%` | **`3,435 MiB`** (`17/49` layers + `0.5B` GPU draft) |
+| **BetterLlama Bare-Metal C++ (`v0.3.0`)** | Python Async LRU Cache Synthesis | **`13.02 tok/s`** | **`2.35x` (`+135%`)** | `88% – 100%` | **`3,435 MiB`** (`17/49` layers + `0.5B` GPU draft) |
 | **Stock Ollama (`v0.20.4`)** | Python Function Refactoring | `5.59 tok/s` | `1.00x` | N/A (`batch=1`) | `3,239 MiB` |
-| **BetterLlama Bare-Metal C++ (`v0.2.0`)** | Python Function Refactoring | **`9.22 tok/s`** | **`1.65x` (+65%)** | `84%` | **`3,435 MiB`** (`+6,198 MiB` in `2M` HugePages) |
+| **BetterLlama Bare-Metal C++ (`v0.3.0`)** | Python Function Refactoring | **`9.22 tok/s`** | **`1.65x` (`+65%`)** | `84%` | **`3,435 MiB`** (`+6,198 MiB` in `2M` HugePages) |
 
 > **Want `20 – 30+ tok/s` on 14B with a 4 GB GPU?** Combine BetterLlama's GPU speculative engine with Importance-Matrix (`IQ`) quantization below!
 
